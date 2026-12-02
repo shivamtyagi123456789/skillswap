@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import logoAsset from '../assets/images/skillswap_logo_1788606818943.jpg';
+import { LOGO_DATA_URI as logoAsset } from '../assets/logo-data';
 
 interface SplashScreenProps {
   onComplete: () => void;
@@ -63,7 +63,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onComplete }) => {
           >
             {/* The exact logo photo as provided by the user as-is */}
             <img
-              src="/logo.jpg"
+              src={logoAsset}
               alt="SkillSwap Logo"
               className="w-64 sm:w-72 max-w-[85vw] h-auto object-contain"
             />

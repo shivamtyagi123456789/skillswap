@@ -1,5 +1,5 @@
 import React from 'react';
-import logoAsset from '../assets/images/skillswap_logo_1788606818943.jpg';
+import { LOGO_DATA_URI as logoAsset } from '../assets/logo-data';
 
 interface SkillSwapLogoProps {
   size?: 'sm' | 'md' | 'lg' | 'xl';

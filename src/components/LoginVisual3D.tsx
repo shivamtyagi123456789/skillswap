@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import logoAsset from '../assets/images/skillswap_logo_1788606818943.jpg';
+import { LOGO_DATA_URI as logoAsset } from '../assets/logo-data';
 import { Sparkles, Users, Video, ShieldCheck, ArrowRightLeft } from 'lucide-react';
 
 interface SkillNode {
