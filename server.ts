@@ -205,9 +205,21 @@ async function userTouchLogin(email: string): Promise<void> {
 const mailTransporter =
   OTP_EMAIL_USER && OTP_EMAIL_APP_PASSWORD
     ? nodemailer.createTransport({
-        service: "gmail",
+        host: "smtp.gmail.com",
+        port: 587,
+        secure: false,
+        requireTLS: true,
+        // Force IPv4: on some hosts (e.g. Render) the IPv6 route to Gmail
+        // SMTP is a black hole and the connection hangs until timeout.
+        // `family` works at runtime but is missing from nodemailer's
+        // published types, hence the cast on this options object.
+        family: 4,
+        connectionTimeout: 10000,
+        greetingTimeout: 10000,
+        socketTimeout: 20000,
         auth: { user: OTP_EMAIL_USER, pass: OTP_EMAIL_APP_PASSWORD },
-      })
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      } as any)
     : null;
 
 function hashOtpCode(email: string, code: string): string {
