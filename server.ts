@@ -206,9 +206,8 @@ const mailTransporter =
   OTP_EMAIL_USER && OTP_EMAIL_APP_PASSWORD
     ? nodemailer.createTransport({
         host: "smtp.gmail.com",
-        port: 587,
-        secure: false,
-        requireTLS: true,
+        port: 465,
+        secure: true,
         // Force IPv4: on some hosts (e.g. Render) the IPv6 route to Gmail
         // SMTP is a black hole and the connection hangs until timeout.
         // `family` works at runtime but is missing from nodemailer's
