@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: skillswap
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: OTP_EMAIL_USER
+        sync: false
+      - key: OTP_EMAIL_APP_PASSWORD
+        sync: false
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: NODE_ENV
+        value: production
