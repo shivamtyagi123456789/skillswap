@@ -18,6 +18,7 @@ app.use(express.static(path.join(process.cwd(), "public")));
 // Email OTP + auth — credentials come from .env (see .env.example).
 // OTP_EMAIL_USER: the Gmail address OTPs are sent from.
 // OTP_EMAIL_APP_PASSWORD: a Gmail App Password for that account (NOT the normal password).
+const BREVO_API_KEY = process.env.BREVO_API_KEY;
 const OTP_EMAIL_USER = process.env.OTP_EMAIL_USER;
 const OTP_EMAIL_APP_PASSWORD = process.env.OTP_EMAIL_APP_PASSWORD;
 // Signs the session tokens (JWT) issued after a successful OTP verify.
@@ -455,13 +456,45 @@ app.post("/api/auth/send-otp", async (req, res) => {
       sendsInWindow: inWindow ? existing!.sendsInWindow + 1 : 1,
     });
 
+    const mailSubject = "Your SkillSwap verification code";
+    const mailText = `Your SkillSwap verification code is ${code}. It expires in 5 minutes. If you did not request this, ignore this email.`;
+    const mailHtml = `<p>Your SkillSwap verification code is <strong style="font-size:20px;letter-spacing:2px">${code}</strong>.</p><p>It expires in 5 minutes. If you did not request this, ignore this email.</p>`;
+
+    // Preferred path: Brevo HTTPS API. Some hosts (e.g. Render free tier)
+    // block outbound SMTP ports entirely, so Gmail SMTP never connects;
+    // HTTPS on 443 always works. Needs BREVO_API_KEY and the sender
+    // address (OTP_EMAIL_USER) verified inside the Brevo account.
+    if (BREVO_API_KEY && OTP_EMAIL_USER) {
+      const brevoRes = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+          "api-key": BREVO_API_KEY,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify({
+          sender: { name: "SkillSwap", email: OTP_EMAIL_USER },
+          to: [{ email }],
+          subject: mailSubject,
+          textContent: mailText,
+          htmlContent: mailHtml,
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!brevoRes.ok) {
+        const detail = await brevoRes.text().catch(() => "");
+        throw new Error(`Brevo send failed (${brevoRes.status}): ${detail.slice(0, 200)}`);
+      }
+      return res.json({ success: true, message: "Verification code sent to your email." });
+    }
+
     if (mailTransporter) {
       await mailTransporter.sendMail({
         from: `SkillSwap <${OTP_EMAIL_USER}>`,
         to: email,
-        subject: "Your SkillSwap verification code",
-        text: `Your SkillSwap verification code is ${code}. It expires in 5 minutes. If you did not request this, ignore this email.`,
-        html: `<p>Your SkillSwap verification code is <strong style="font-size:20px;letter-spacing:2px">${code}</strong>.</p><p>It expires in 5 minutes. If you did not request this, ignore this email.</p>`,
+        subject: mailSubject,
+        text: mailText,
+        html: mailHtml,
       });
       return res.json({ success: true, message: "Verification code sent to your email." });
     }
