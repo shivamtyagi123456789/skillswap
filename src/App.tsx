@@ -12,7 +12,6 @@ import {
 import { INITIAL_MITS_PEERS } from './data/initialPeers';
 import { DEMO_FLAGS, DEMO_SESSIONS } from './data/demoData';
 import { ALL_MITS_BRANCHES } from './data/mitsBranches';
-import { SplashScreen } from './components/SplashScreen';
 import { AuthModal } from './components/AuthModal';
 import { Navbar, NavigationTab } from './components/Navbar';
 import { FeedView } from './components/FeedView';
@@ -36,8 +35,7 @@ const STORAGE_KEY_REQUESTS = 'skillswap_requests';
 const STORAGE_KEY_CHATS = 'skillswap_chats';
 
 export default function App() {
-  // Splash Screen State
-  const [showSplash, setShowSplash] = useState(true);
+  // Splash screen removed at the user's request — the app opens directly.
 
   // Authenticated User State (Starts as null so Splash -> Sign Up / Log In appears on app open)
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => {
@@ -515,11 +513,6 @@ export default function App() {
         (r) => r.toUserId === currentUser.id && r.status === 'pending'
       ).length
     : 0;
-
-  // 1. Initial Splash Screen
-  if (showSplash) {
-    return <SplashScreen onComplete={() => setShowSplash(false)} />;
-  }
 
   // 2. Authentication Screen (If not logged in, or explicitly opening new account modal)
   if (!currentUser || isNewAccountModalOpen) {
