@@ -26,6 +26,18 @@ const OTP_EMAIL_APP_PASSWORD = process.env.OTP_EMAIL_APP_PASSWORD;
 const AUTH_SECRET =
   process.env.AUTH_SECRET || process.env.OTP_SESSION_SECRET || crypto.randomBytes(32).toString("hex");
 
+// Site admins (comma-separated ADMIN_EMAILS) review club ownership claims.
+const ADMIN_EMAILS = new Set(
+  (process.env.ADMIN_EMAILS || "26cs1sh127@mitsgwl.ac.in,shivamtyagi96444@gmail.com")
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean)
+);
+
+function isAdminEmail(email: string): boolean {
+  return ADMIN_EMAILS.has(email.trim().toLowerCase());
+}
+
 const OTP_TTL_MS = 5 * 60 * 1000;         // code stays valid for 5 minutes
 const OTP_MAX_ATTEMPTS = 5;               // wrong guesses allowed per code
 const OTP_RESEND_COOLDOWN_MS = 30 * 1000; // wait between two sends to same email
@@ -77,6 +89,53 @@ async function initDb() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )`);
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS clubs (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      coordinators TEXT NOT NULL,
+      claimed_by TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS club_members (
+      club_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (club_id, user_id)
+    )`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS club_roles (
+      club_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      assigned_by TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (club_id, user_id)
+    )`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS club_claims (
+      id TEXT PRIMARY KEY,
+      club_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      enrollment TEXT,
+      phone TEXT,
+      proof_url TEXT,
+      coordinator_name TEXT,
+      note TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS club_posts (
+      id TEXT PRIMARY KEY,
+      club_id TEXT NOT NULL,
+      author_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS otp_codes (
       email TEXT PRIMARY KEY,
       code_hash TEXT NOT NULL,
@@ -86,7 +145,7 @@ async function initDb() {
       send_window_start BIGINT NOT NULL,
       sends_in_window INT NOT NULL DEFAULT 1
     )`);
-  console.log("[db] Connected to Postgres — users, otp_codes, swap_requests, chat_messages tables ready.");
+  console.log("[db] Connected to Postgres — users, otp_codes, swap_requests, chat_messages, clubs tables ready.");
 }
 
 // Seed the demo directory (the 3 sample MITS students) into the users table so
@@ -115,7 +174,10 @@ async function seedDemoPeers() {
     console.error("[db] seed failed:", e?.message || e);
   }
 }
-initDb().then(seedDemoPeers).catch((e) => console.error("[db] init failed:", e?.message || e));
+initDb()
+  .then(seedDemoPeers)
+  .then(seedClubs)
+  .catch((e) => console.error("[db] init failed:", e?.message || e));
 
 // ---- OTP store (Postgres or memory) ----
 interface OtpRecord {
@@ -201,6 +263,311 @@ async function userUpdate(email: string, profile: any): Promise<void> {
 async function userTouchLogin(email: string): Promise<void> {
   if (!pool) return;
   await pool.query("UPDATE users SET last_login_at = now() WHERE email = $1", [email]);
+}
+
+async function userGetById(id: string): Promise<any | null> {
+  if (!pool) {
+    for (const profile of userMemory.values()) {
+      if (profile?.id === id) return profile;
+    }
+    return null;
+  }
+  const r = await pool.query("SELECT profile FROM users WHERE id = $1", [id]);
+  return r.rows.length ? r.rows[0].profile : null;
+}
+
+// ---------------------------------------------------------------------------
+// CLUBS (Phase 4) — official MITS clubs & societies seeded from the college
+// list. Each club is a community page: anyone can join and read, only the
+// verified President and the VPs they assign can post announcements.
+// Ownership is granted through a claim an admin reviews.
+// ---------------------------------------------------------------------------
+function clubSlug(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+interface ClubRow {
+  id: string;
+  name: string;
+  kind: string;
+  coordinators: string;
+  claimedBy: string | null;
+}
+interface ClubClaim {
+  id: string;
+  clubId: string;
+  userId: string;
+  enrollment: string;
+  phone: string;
+  proofUrl: string;
+  coordinatorName: string;
+  note: string;
+  status: string;
+  createdAt: string;
+}
+interface ClubPost {
+  id: string;
+  clubId: string;
+  authorId: string;
+  title: string;
+  body: string;
+  createdAt: string;
+}
+
+const clubMemory = new Map<string, ClubRow>();
+const clubMemberMemory = new Map<string, Set<string>>();
+const clubRoleMemory = new Map<string, { role: string; assignedBy: string | null }>();
+const clubClaimMemory = new Map<string, ClubClaim>();
+const clubPostMemory = new Map<string, ClubPost>();
+
+function loadClubSeed(): ClubRow[] {
+  try {
+    const seedPath = path.join(process.cwd(), "server", "seed-clubs.json");
+    if (!existsSync(seedPath)) return [];
+    const raw = JSON.parse(readFileSync(seedPath, "utf8")) as any[];
+    return raw
+      .filter((c) => c?.name)
+      .map((c) => ({
+        id: clubSlug(String(c.name)),
+        name: String(c.name),
+        kind: c.kind === "society" ? "society" : "club",
+        coordinators: String(c.coordinators || ""),
+        claimedBy: null,
+      }));
+  } catch (e: any) {
+    console.error("[clubs] seed load failed:", e?.message || e);
+    return [];
+  }
+}
+
+async function seedClubs() {
+  const clubs = loadClubSeed();
+  if (clubs.length === 0) return;
+  if (!pool) {
+    for (const club of clubs) {
+      if (!clubMemory.has(club.id)) clubMemory.set(club.id, club);
+    }
+    console.log(`[clubs] seeded ${clubs.length} clubs (in-memory)`);
+    return;
+  }
+  for (const club of clubs) {
+    await pool.query(
+      `INSERT INTO clubs (id, name, kind, coordinators) VALUES ($1,$2,$3,$4)
+       ON CONFLICT (id) DO NOTHING`,
+      [club.id, club.name, club.kind, club.coordinators]
+    );
+  }
+  console.log(`[clubs] seeded ${clubs.length} clubs`);
+}
+
+async function clubsAll(): Promise<ClubRow[]> {
+  if (!pool) return [...clubMemory.values()];
+  const r = await pool.query("SELECT id, name, kind, coordinators, claimed_by FROM clubs");
+  return r.rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    kind: row.kind,
+    coordinators: row.coordinators,
+    claimedBy: row.claimed_by || null,
+  }));
+}
+
+async function clubGet(id: string): Promise<ClubRow | null> {
+  if (!pool) return clubMemory.get(id) || null;
+  const r = await pool.query("SELECT id, name, kind, coordinators, claimed_by FROM clubs WHERE id = $1", [id]);
+  if (r.rows.length === 0) return null;
+  const row = r.rows[0];
+  return { id: row.id, name: row.name, kind: row.kind, coordinators: row.coordinators, claimedBy: row.claimed_by || null };
+}
+
+async function clubSetClaimed(id: string, userId: string | null): Promise<void> {
+  if (!pool) {
+    const club = clubMemory.get(id);
+    if (club) club.claimedBy = userId;
+    return;
+  }
+  await pool.query("UPDATE clubs SET claimed_by = $2 WHERE id = $1", [id, userId]);
+}
+
+async function clubMemberCount(clubId: string): Promise<number> {
+  if (!pool) return clubMemberMemory.get(clubId)?.size || 0;
+  const r = await pool.query("SELECT COUNT(*)::int AS n FROM club_members WHERE club_id = $1", [clubId]);
+  return r.rows[0].n;
+}
+
+async function clubIsMember(clubId: string, userId: string): Promise<boolean> {
+  if (!pool) return clubMemberMemory.get(clubId)?.has(userId) || false;
+  const r = await pool.query("SELECT 1 FROM club_members WHERE club_id = $1 AND user_id = $2", [clubId, userId]);
+  return r.rows.length > 0;
+}
+
+async function clubJoin(clubId: string, userId: string): Promise<void> {
+  if (!pool) {
+    if (!clubMemberMemory.has(clubId)) clubMemberMemory.set(clubId, new Set());
+    clubMemberMemory.get(clubId)!.add(userId);
+    return;
+  }
+  await pool.query(
+    "INSERT INTO club_members (club_id, user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+    [clubId, userId]
+  );
+}
+
+async function clubLeave(clubId: string, userId: string): Promise<void> {
+  if (!pool) {
+    clubMemberMemory.get(clubId)?.delete(userId);
+    return;
+  }
+  await pool.query("DELETE FROM club_members WHERE club_id = $1 AND user_id = $2", [clubId, userId]);
+}
+
+async function clubRoleOf(clubId: string, userId: string): Promise<string | null> {
+  if (!pool) return clubRoleMemory.get(`${clubId}:${userId}`)?.role || null;
+  const r = await pool.query("SELECT role FROM club_roles WHERE club_id = $1 AND user_id = $2", [clubId, userId]);
+  return r.rows.length ? r.rows[0].role : null;
+}
+
+async function clubRoles(clubId: string): Promise<Array<{ userId: string; role: string }>> {
+  if (!pool) {
+    const out: Array<{ userId: string; role: string }> = [];
+    for (const [key, value] of clubRoleMemory.entries()) {
+      if (key.startsWith(`${clubId}:`)) out.push({ userId: key.slice(clubId.length + 1), role: value.role });
+    }
+    return out;
+  }
+  const r = await pool.query("SELECT user_id, role FROM club_roles WHERE club_id = $1", [clubId]);
+  return r.rows.map((row) => ({ userId: row.user_id, role: row.role }));
+}
+
+async function clubRoleSet(clubId: string, userId: string, role: string, assignedBy: string | null): Promise<void> {
+  if (!pool) {
+    clubRoleMemory.set(`${clubId}:${userId}`, { role, assignedBy });
+    return;
+  }
+  await pool.query(
+    `INSERT INTO club_roles (club_id, user_id, role, assigned_by) VALUES ($1,$2,$3,$4)
+     ON CONFLICT (club_id, user_id) DO UPDATE SET role = EXCLUDED.role, assigned_by = EXCLUDED.assigned_by`,
+    [clubId, userId, role, assignedBy]
+  );
+}
+
+async function clubRoleDelete(clubId: string, userId: string): Promise<void> {
+  if (!pool) {
+    clubRoleMemory.delete(`${clubId}:${userId}`);
+    return;
+  }
+  await pool.query("DELETE FROM club_roles WHERE club_id = $1 AND user_id = $2", [clubId, userId]);
+}
+
+async function claimCreate(claim: ClubClaim): Promise<void> {
+  if (!pool) {
+    clubClaimMemory.set(claim.id, claim);
+    return;
+  }
+  await pool.query(
+    `INSERT INTO club_claims (id, club_id, user_id, enrollment, phone, proof_url, coordinator_name, note, status)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+    [claim.id, claim.clubId, claim.userId, claim.enrollment, claim.phone, claim.proofUrl, claim.coordinatorName, claim.note, claim.status]
+  );
+}
+
+async function claimGet(id: string): Promise<ClubClaim | null> {
+  if (!pool) return clubClaimMemory.get(id) || null;
+  const r = await pool.query("SELECT * FROM club_claims WHERE id = $1", [id]);
+  if (r.rows.length === 0) return null;
+  const row = r.rows[0];
+  return {
+    id: row.id, clubId: row.club_id, userId: row.user_id, enrollment: row.enrollment || "",
+    phone: row.phone || "", proofUrl: row.proof_url || "", coordinatorName: row.coordinator_name || "",
+    note: row.note || "", status: row.status, createdAt: new Date(row.created_at).toISOString(),
+  };
+}
+
+async function claimsPending(): Promise<ClubClaim[]> {
+  if (!pool) return [...clubClaimMemory.values()].filter((c) => c.status === "pending");
+  const r = await pool.query("SELECT * FROM club_claims WHERE status = 'pending' ORDER BY created_at ASC");
+  return r.rows.map((row) => ({
+    id: row.id, clubId: row.club_id, userId: row.user_id, enrollment: row.enrollment || "",
+    phone: row.phone || "", proofUrl: row.proof_url || "", coordinatorName: row.coordinator_name || "",
+    note: row.note || "", status: row.status, createdAt: new Date(row.created_at).toISOString(),
+  }));
+}
+
+async function claimPendingFor(clubId: string, userId: string): Promise<ClubClaim | null> {
+  const pending = await claimsPending();
+  return pending.find((c) => c.clubId === clubId && c.userId === userId) || null;
+}
+
+async function claimSetStatus(id: string, status: string): Promise<void> {
+  if (!pool) {
+    const claim = clubClaimMemory.get(id);
+    if (claim) claim.status = status;
+    return;
+  }
+  await pool.query("UPDATE club_claims SET status = $2 WHERE id = $1", [id, status]);
+}
+
+async function claimsRejectOthersPending(clubId: string, keepId: string): Promise<void> {
+  if (!pool) {
+    for (const claim of clubClaimMemory.values()) {
+      if (claim.clubId === clubId && claim.id !== keepId && claim.status === "pending") claim.status = "rejected";
+    }
+    return;
+  }
+  await pool.query(
+    "UPDATE club_claims SET status = 'rejected' WHERE club_id = $1 AND id <> $2 AND status = 'pending'",
+    [clubId, keepId]
+  );
+}
+
+async function postCreate(post: ClubPost): Promise<void> {
+  if (!pool) {
+    clubPostMemory.set(post.id, post);
+    return;
+  }
+  await pool.query(
+    "INSERT INTO club_posts (id, club_id, author_id, title, body) VALUES ($1,$2,$3,$4,$5)",
+    [post.id, post.clubId, post.authorId, post.title, post.body]
+  );
+}
+
+async function postsForClub(clubId: string): Promise<ClubPost[]> {
+  if (!pool) {
+    return [...clubPostMemory.values()]
+      .filter((p) => p.clubId === clubId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+  const r = await pool.query(
+    "SELECT * FROM club_posts WHERE club_id = $1 ORDER BY created_at DESC",
+    [clubId]
+  );
+  return r.rows.map((row) => ({
+    id: row.id, clubId: row.club_id, authorId: row.author_id, title: row.title, body: row.body,
+    createdAt: new Date(row.created_at).toISOString(),
+  }));
+}
+
+async function postGet(id: string): Promise<ClubPost | null> {
+  if (!pool) return clubPostMemory.get(id) || null;
+  const r = await pool.query("SELECT * FROM club_posts WHERE id = $1", [id]);
+  if (r.rows.length === 0) return null;
+  const row = r.rows[0];
+  return {
+    id: row.id, clubId: row.club_id, authorId: row.author_id, title: row.title, body: row.body,
+    createdAt: new Date(row.created_at).toISOString(),
+  };
+}
+
+async function postDelete(id: string): Promise<void> {
+  if (!pool) {
+    clubPostMemory.delete(id);
+    return;
+  }
+  await pool.query("DELETE FROM club_posts WHERE id = $1", [id]);
 }
 
 const mailTransporter =
@@ -583,7 +950,7 @@ app.get("/api/auth/me", requireAuth, async (req: any, res) => {
   if (!user) {
     return res.status(404).json({ success: false, error: "Account not found. Complete your profile first." });
   }
-  return res.json({ success: true, user });
+  return res.json({ success: true, user, isAdmin: isAdminEmail(req.auth.email as string) });
 });
 
 // Save profile edits for the logged-in user.
@@ -743,6 +1110,334 @@ app.post("/api/chats/sync", requireAuth, async (req: any, res) => {
   } catch (error: any) {
     console.error("[chats] sync error:", error?.message || error);
     return res.status(500).json({ success: false, error: "Could not sync chats." });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// CLUBS API (Phase 4) — directory, community pages, claims, roles, posts.
+// ---------------------------------------------------------------------------
+function publicUser(profile: any) {
+  if (!profile) return null;
+  return { id: profile.id, name: profile.name || profile.username || "Student", email: profile.email || "", avatar: profile.avatar || "" };
+}
+
+async function clubSummary(club: ClubRow, meId: string) {
+  const [memberCount, joined, myRole] = await Promise.all([
+    clubMemberCount(club.id),
+    clubIsMember(club.id, meId),
+    clubRoleOf(club.id, meId),
+  ]);
+  const owner = club.claimedBy ? publicUser(await userGetById(club.claimedBy)) : null;
+  return {
+    id: club.id,
+    name: club.name,
+    kind: club.kind,
+    coordinators: club.coordinators,
+    claimed: !!club.claimedBy,
+    claimedBy: owner,
+    memberCount,
+    joined,
+    myRole,
+  };
+}
+
+app.get("/api/clubs", requireAuth, async (req: any, res) => {
+  try {
+    const me = await myProfile(req);
+    if (!me) return res.status(404).json({ success: false, error: "Account not found." });
+    const clubs = await clubsAll();
+    clubs.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "club" ? -1 : 1));
+    const out = [];
+    for (const club of clubs) out.push(await clubSummary(club, me.id));
+    return res.json({ success: true, clubs: out });
+  } catch (error: any) {
+    console.error("[clubs] list error:", error?.message || error);
+    return res.status(500).json({ success: false, error: "Could not load clubs." });
+  }
+});
+
+app.get("/api/clubs/:id", requireAuth, async (req: any, res) => {
+  try {
+    const me = await myProfile(req);
+    if (!me) return res.status(404).json({ success: false, error: "Account not found." });
+    const club = await clubGet(req.params.id);
+    if (!club) return res.status(404).json({ success: false, error: "Club not found." });
+    const summary = await clubSummary(club, me.id);
+    const roles = await clubRoles(club.id);
+    const presidentRole = roles.find((r) => r.role === "president");
+    const president = presidentRole ? publicUser(await userGetById(presidentRole.userId)) : summary.claimedBy;
+    const vps = [];
+    for (const r of roles.filter((x) => x.role === "vp")) {
+      const u = publicUser(await userGetById(r.userId));
+      if (u) vps.push(u);
+    }
+    const posts = [];
+    for (const post of await postsForClub(club.id)) {
+      const author = publicUser(await userGetById(post.authorId));
+      posts.push({
+        id: post.id,
+        title: post.title,
+        body: post.body,
+        createdAt: post.createdAt,
+        authorId: post.authorId,
+        authorName: author?.name || "Student",
+        authorRole: await clubRoleOf(club.id, post.authorId),
+      });
+    }
+    const myClaim = await claimPendingFor(club.id, me.id);
+    return res.json({
+      success: true,
+      club: { ...summary, president, vps, posts, myClaim: myClaim ? { id: myClaim.id, status: myClaim.status } : null },
+    });
+  } catch (error: any) {
+    console.error("[clubs] detail error:", error?.message || error);
+    return res.status(500).json({ success: false, error: "Could not load the club." });
+  }
+});
+
+app.post("/api/clubs/:id/join", requireAuth, async (req: any, res) => {
+  try {
+    const me = await myProfile(req);
+    if (!me) return res.status(404).json({ success: false, error: "Account not found." });
+    const club = await clubGet(req.params.id);
+    if (!club) return res.status(404).json({ success: false, error: "Club not found." });
+    await clubJoin(club.id, me.id);
+    return res.json({ success: true, memberCount: await clubMemberCount(club.id) });
+  } catch (error: any) {
+    console.error("[clubs] join error:", error?.message || error);
+    return res.status(500).json({ success: false, error: "Could not join the club." });
+  }
+});
+
+app.post("/api/clubs/:id/leave", requireAuth, async (req: any, res) => {
+  try {
+    const me = await myProfile(req);
+    if (!me) return res.status(404).json({ success: false, error: "Account not found." });
+    const club = await clubGet(req.params.id);
+    if (!club) return res.status(404).json({ success: false, error: "Club not found." });
+    await clubLeave(club.id, me.id);
+    return res.json({ success: true, memberCount: await clubMemberCount(club.id) });
+  } catch (error: any) {
+    console.error("[clubs] leave error:", error?.message || error);
+    return res.status(500).json({ success: false, error: "Could not leave the club." });
+  }
+});
+
+app.post("/api/clubs/:id/claim", requireAuth, async (req: any, res) => {
+  try {
+    const me = await myProfile(req);
+    if (!me) return res.status(404).json({ success: false, error: "Account not found." });
+    const club = await clubGet(req.params.id);
+    if (!club) return res.status(404).json({ success: false, error: "Club not found." });
+    if (club.claimedBy) {
+      return res.status(409).json({ success: false, error: "This club already has a verified President." });
+    }
+    const existing = await claimPendingFor(club.id, me.id);
+    if (existing) {
+      return res.status(409).json({ success: false, error: "You already have a pending claim for this club." });
+    }
+    const enrollment = typeof req.body?.enrollment === "string" ? req.body.enrollment.trim() : "";
+    const phone = typeof req.body?.phone === "string" ? req.body.phone.trim() : "";
+    const coordinatorName = typeof req.body?.coordinatorName === "string" ? req.body.coordinatorName.trim() : "";
+    if (!enrollment || !phone || !coordinatorName) {
+      return res.status(400).json({ success: false, error: "Enrollment number, phone and faculty coordinator name are required." });
+    }
+    const claim: ClubClaim = {
+      id: `claim-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
+      clubId: club.id,
+      userId: me.id,
+      enrollment,
+      phone,
+      proofUrl: typeof req.body?.proofUrl === "string" ? req.body.proofUrl.trim() : "",
+      coordinatorName,
+      note: typeof req.body?.note === "string" ? req.body.note.trim() : "",
+      status: "pending",
+      createdAt: new Date().toISOString(),
+    };
+    await claimCreate(claim);
+    return res.status(201).json({ success: true, claim: { id: claim.id, status: claim.status } });
+  } catch (error: any) {
+    console.error("[clubs] claim error:", error?.message || error);
+    return res.status(500).json({ success: false, error: "Could not submit the claim." });
+  }
+});
+
+function requireAdmin(req: any, res: any): boolean {
+  if (!isAdminEmail(req.auth.email as string)) {
+    res.status(403).json({ success: false, error: "Admin access only." });
+    return false;
+  }
+  return true;
+}
+
+app.get("/api/admin/claims", requireAuth, async (req: any, res) => {
+  try {
+    if (!requireAdmin(req, res)) return;
+    const pending = await claimsPending();
+    const out = [];
+    for (const claim of pending) {
+      const club = await clubGet(claim.clubId);
+      const claimant = publicUser(await userGetById(claim.userId));
+      out.push({
+        id: claim.id,
+        clubId: claim.clubId,
+        clubName: club?.name || claim.clubId,
+        clubCoordinators: club?.coordinators || "",
+        claimant,
+        enrollment: claim.enrollment,
+        phone: claim.phone,
+        proofUrl: claim.proofUrl,
+        coordinatorName: claim.coordinatorName,
+        note: claim.note,
+        status: claim.status,
+        createdAt: claim.createdAt,
+      });
+    }
+    return res.json({ success: true, claims: out });
+  } catch (error: any) {
+    console.error("[admin] claims error:", error?.message || error);
+    return res.status(500).json({ success: false, error: "Could not load claims." });
+  }
+});
+
+app.post("/api/admin/claims/:id/approve", requireAuth, async (req: any, res) => {
+  try {
+    if (!requireAdmin(req, res)) return;
+    const me = await myProfile(req);
+    const claim = await claimGet(req.params.id);
+    if (!claim || claim.status !== "pending") {
+      return res.status(404).json({ success: false, error: "Pending claim not found." });
+    }
+    const club = await clubGet(claim.clubId);
+    if (!club) return res.status(404).json({ success: false, error: "Club not found." });
+    if (club.claimedBy && club.claimedBy !== claim.userId) {
+      return res.status(409).json({ success: false, error: "This club is already claimed." });
+    }
+    await clubSetClaimed(club.id, claim.userId);
+    await clubRoleSet(club.id, claim.userId, "president", me?.id || null);
+    await clubJoin(club.id, claim.userId);
+    await claimSetStatus(claim.id, "approved");
+    await claimsRejectOthersPending(club.id, claim.id);
+    return res.json({ success: true });
+  } catch (error: any) {
+    console.error("[admin] approve error:", error?.message || error);
+    return res.status(500).json({ success: false, error: "Could not approve the claim." });
+  }
+});
+
+app.post("/api/admin/claims/:id/reject", requireAuth, async (req: any, res) => {
+  try {
+    if (!requireAdmin(req, res)) return;
+    const claim = await claimGet(req.params.id);
+    if (!claim || claim.status !== "pending") {
+      return res.status(404).json({ success: false, error: "Pending claim not found." });
+    }
+    await claimSetStatus(claim.id, "rejected");
+    return res.json({ success: true });
+  } catch (error: any) {
+    console.error("[admin] reject error:", error?.message || error);
+    return res.status(500).json({ success: false, error: "Could not reject the claim." });
+  }
+});
+
+app.post("/api/clubs/:id/vps", requireAuth, async (req: any, res) => {
+  try {
+    const me = await myProfile(req);
+    if (!me) return res.status(404).json({ success: false, error: "Account not found." });
+    const club = await clubGet(req.params.id);
+    if (!club) return res.status(404).json({ success: false, error: "Club not found." });
+    if ((await clubRoleOf(club.id, me.id)) !== "president") {
+      return res.status(403).json({ success: false, error: "Only the club President can assign Vice Presidents." });
+    }
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    if (!email) return res.status(400).json({ success: false, error: "The VP's registered email is required." });
+    const target = await userGetByEmail(email);
+    if (!target) {
+      return res.status(404).json({ success: false, error: "No registered SkillSwap user with that email." });
+    }
+    if (target.id === me.id) {
+      return res.status(400).json({ success: false, error: "You are already the President of this club." });
+    }
+    await clubRoleSet(club.id, target.id, "vp", me.id);
+    await clubJoin(club.id, target.id);
+    return res.status(201).json({ success: true, vp: publicUser(target) });
+  } catch (error: any) {
+    console.error("[clubs] vp add error:", error?.message || error);
+    return res.status(500).json({ success: false, error: "Could not assign the VP." });
+  }
+});
+
+app.delete("/api/clubs/:id/vps/:userId", requireAuth, async (req: any, res) => {
+  try {
+    const me = await myProfile(req);
+    if (!me) return res.status(404).json({ success: false, error: "Account not found." });
+    const club = await clubGet(req.params.id);
+    if (!club) return res.status(404).json({ success: false, error: "Club not found." });
+    if ((await clubRoleOf(club.id, me.id)) !== "president") {
+      return res.status(403).json({ success: false, error: "Only the club President can remove Vice Presidents." });
+    }
+    if ((await clubRoleOf(club.id, req.params.userId)) !== "vp") {
+      return res.status(404).json({ success: false, error: "That user is not a VP of this club." });
+    }
+    await clubRoleDelete(club.id, req.params.userId);
+    return res.json({ success: true });
+  } catch (error: any) {
+    console.error("[clubs] vp remove error:", error?.message || error);
+    return res.status(500).json({ success: false, error: "Could not remove the VP." });
+  }
+});
+
+app.post("/api/clubs/:id/posts", requireAuth, async (req: any, res) => {
+  try {
+    const me = await myProfile(req);
+    if (!me) return res.status(404).json({ success: false, error: "Account not found." });
+    const club = await clubGet(req.params.id);
+    if (!club) return res.status(404).json({ success: false, error: "Club not found." });
+    const role = await clubRoleOf(club.id, me.id);
+    if (role !== "president" && role !== "vp") {
+      return res.status(403).json({ success: false, error: "Only the club President and Vice Presidents can post announcements." });
+    }
+    const title = typeof req.body?.title === "string" ? req.body.title.trim() : "";
+    const body = typeof req.body?.body === "string" ? req.body.body.trim() : "";
+    if (!body) return res.status(400).json({ success: false, error: "Announcement text is required." });
+    const post: ClubPost = {
+      id: `post-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
+      clubId: club.id,
+      authorId: me.id,
+      title,
+      body,
+      createdAt: new Date().toISOString(),
+    };
+    await postCreate(post);
+    return res.status(201).json({
+      success: true,
+      post: { ...post, authorName: me.name || "Student", authorRole: role },
+    });
+  } catch (error: any) {
+    console.error("[clubs] post error:", error?.message || error);
+    return res.status(500).json({ success: false, error: "Could not publish the announcement." });
+  }
+});
+
+app.delete("/api/clubs/:id/posts/:postId", requireAuth, async (req: any, res) => {
+  try {
+    const me = await myProfile(req);
+    if (!me) return res.status(404).json({ success: false, error: "Account not found." });
+    const club = await clubGet(req.params.id);
+    if (!club) return res.status(404).json({ success: false, error: "Club not found." });
+    const post = await postGet(req.params.postId);
+    if (!post || post.clubId !== club.id) {
+      return res.status(404).json({ success: false, error: "Announcement not found." });
+    }
+    const myRole = await clubRoleOf(club.id, me.id);
+    if (post.authorId !== me.id && myRole !== "president") {
+      return res.status(403).json({ success: false, error: "Only the author or the club President can delete this announcement." });
+    }
+    await postDelete(post.id);
+    return res.json({ success: true });
+  } catch (error: any) {
+    console.error("[clubs] post delete error:", error?.message || error);
+    return res.status(500).json({ success: false, error: "Could not delete the announcement." });
   }
 });
 

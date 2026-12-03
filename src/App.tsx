@@ -17,6 +17,7 @@ import { AuthModal } from './components/AuthModal';
 import { Navbar, NavigationTab } from './components/Navbar';
 import { FeedView } from './components/FeedView';
 import { DiscoverStudentsView } from './components/DiscoverStudentsView';
+import { ClubsView } from './components/ClubsView';
 import { ProfileView } from './components/profile/ProfileView';
 import { CoordinatorDashboard } from './components/CoordinatorDashboard';
 import { AIAssistantWidget } from './components/AIAssistantWidget';
@@ -148,7 +149,7 @@ export default function App() {
     fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data?.success && data.user) setCurrentUser(data.user);
+        if (data?.success && data.user) setCurrentUser({ ...data.user, isAdmin: !!data.isAdmin });
       })
       .catch(() => {});
   }, []);
@@ -624,7 +625,12 @@ export default function App() {
           />
         )}
 
-        {/* VIEW 4: Campus Coordinator Console */}
+        {/* VIEW 4: Clubs & Societies */}
+        {!viewingProfilePeer && activeTab === 'clubs' && (
+          <ClubsView currentUser={currentUser} />
+        )}
+
+        {/* VIEW 5: Campus Coordinator Console */}
         {!viewingProfilePeer && activeTab === 'coordinator' && (
           <CoordinatorDashboard
             allStudents={peers}

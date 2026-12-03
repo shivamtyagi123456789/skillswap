@@ -13,11 +13,12 @@ import {
   Compass,
   Home,
   User,
+  Users,
   X,
   Sparkles
 } from 'lucide-react';
 
-export type NavigationTab = 'feed' | 'discover' | 'profile' | 'coordinator';
+export type NavigationTab = 'feed' | 'discover' | 'clubs' | 'profile' | 'coordinator';
 
 interface NavbarProps {
   currentUser: UserProfile;
@@ -128,6 +129,19 @@ export const Navbar: React.FC<NavbarProps> = ({
               >
                 <Compass className="w-3.5 h-3.5" />
                 <span>Discover</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onChangeTab('clubs')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center space-x-1.5 ${
+                  activeTab === 'clubs'
+                    ? 'bg-white dark:bg-[#101c30] text-slate-900 dark:text-white shadow-2xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Clubs</span>
               </button>
 
               <button
@@ -288,6 +302,19 @@ export const Navbar: React.FC<NavbarProps> = ({
         >
           <Compass className="w-4 h-4 mb-0.5" />
           <span>Discover</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onChangeTab('clubs')}
+          className={`flex flex-col items-center py-1 px-3 rounded-xl text-[10px] font-bold transition-colors cursor-pointer ${
+            activeTab === 'clubs'
+              ? 'text-teal-600 dark:text-teal-400'
+              : 'text-slate-500 dark:text-slate-400'
+          }`}
+        >
+          <Users className="w-4 h-4 mb-0.5" />
+          <span>Clubs</span>
         </button>
 
         <button

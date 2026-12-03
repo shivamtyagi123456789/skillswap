@@ -104,6 +104,7 @@ export interface UserProfile {
   suspended: boolean;
   appealPending: boolean;
   credits?: number;
+  isAdmin?: boolean;
 }
 
 // --- Peer Review (session-linked, no arbitrary reviews) ---
